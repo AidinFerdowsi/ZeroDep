@@ -163,6 +163,93 @@ test('resolves conditional imports and known prefixes without implicating unrela
     assert.equal(packages.find((p) => p.name === report.name).referenceCount, report.referenceCount);
 });
 
+test('distinguishes local paths and private loader calls from configurable view engines', async (t) => {
+  const root = fixture(t);
+  write(
+    root,
+    'routes.cjs',
+    [
+      "var path = require('node:path');",
+      "var dir = path.join(__dirname, '..', 'controllers');",
+      'exports.boot = function (name) { var file = path.join(dir, name); return require(file); };',
+      'function format(path) { return require(path); }',
+      "format('./users');",
+      'function View(ext) { var mod = ext.slice(1); return require(mod).__express; }',
+      'module.exports.View = View;'
+    ].join('\n')
+  );
+  const report = await analyze(root, 'is-number');
+  assert.deepEqual(report.uncertainties, [{ file: 'routes.cjs', line: 6, detail: 'require(mod)' }]);
+});
+
+test('resolves all caller choices and reports package paths constructed with node:path', async (t) => {
+  const root = fixture(t, 'is-odd', true);
+  write(
+    root,
+    'loaders.mjs',
+    [
+      "import path from 'node:path';",
+      'function load(name) { return import(name); }',
+      "load('./local'); load('is-number'); load('to-regex-range/extra');",
+      "const root = '/project/node_modules';",
+      "import(path.join(root, 'is-number', 'sub'));",
+      'export const plugin = name => import(path.join(root, name));',
+      "let pkg = 'is-number'; import(pkg);"
+    ].join('\n')
+  );
+  for (const [name, expected] of [
+    ['is-number', [2, 5, 7]],
+    ['to-regex-range', [2]]
+  ]) {
+    const report = await analyze(root, name);
+    assert.deepEqual(report.references.filter((r) => r.file === 'loaders.mjs').map((r) => r.line), expected);
+    assert.deepEqual(report.uncertainties.map((r) => r.line), [6]);
+  }
+});
+
+test('keeps package paths visible through normalization and partially known joins', async (t) => {
+  const root = fixture(t);
+  write(
+    root,
+    'join.cjs',
+    [
+      "const path = require('path');",
+      "require(path.join('./is-number'));",
+      "require(path.join(__dirname, 'node_modules', 'is-number'));",
+      "require(path.join('./' + userInput));",
+      "require(path.join(__dirname, 'node_modules/' + userInput));",
+      "require(path.join(__dirname, userInput, 'node_modules', 'is-number'));"
+    ].join('\n')
+  );
+  const report = await analyze(root, 'is-number');
+  assert.deepEqual(report.references.filter((r) => r.file === 'join.cjs').map((r) => r.line), [2, 3]);
+  assert.deepEqual(report.uncertainties.map((r) => r.line), [4, 5, 6]);
+});
+
+test('keeps escaped loaders, changed inputs, and lookalike path helpers unresolved', async (t) => {
+  const root = fixture(t);
+  write(
+    root,
+    'dynamic.cjs',
+    [
+      "function exposed(id) { return require(id); } exposed('./a'); module.exports = { exposed };",
+      "function mixed(id) { return import(id); } mixed('is-number'); mixed(process.env.PKG);",
+      "function changed(id) { id = process.env.PKG; return require(id); } changed('./a');",
+      "let local = './a'; ({ local } = options); require.resolve(local);",
+      "function fake(path) { return require(path.join(__dirname, 'file')); }",
+      "const path = require('path');",
+      "exports.shadow = function (__dirname) { return require(path.join(__dirname, 'file')); };",
+      'function rest(id) { return import(id); } rest(...names);',
+      "function alias(id) { return require(id); } alias('is-number'); register(alias);",
+      "const patched = require('node:path'); patched.join = customJoin;",
+      "require(patched.join(__dirname, 'file'));"
+    ].join('\n')
+  );
+  const result = await analyze(root, 'is-number');
+  assert.deepEqual(result.uncertainties.map((r) => r.line), [1, 2, 3, 4, 5, 7, 8, 9, 11]);
+  assert.deepEqual(result.references.filter((r) => r.file === 'dynamic.cjs').map((r) => r.line), [2, 9]);
+});
+
 test('keeps unknown branches and cyclic constants visible alongside concrete imports', async (t) => {
   const root = fixture(t);
   write(

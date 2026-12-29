@@ -22,20 +22,96 @@ function matches(text, name) {
   return new RegExp('(?:^|[^\\w@./-]|node_modules/)' + escaped + '(?=$|/|[^\\w.-])').test(text);
 }
 
+function identifierSymbol(node, checker) {
+  const parent = node.parent;
+  if (ts.isExportSpecifier(parent)) return checker.getExportSpecifierLocalTargetSymbol(parent);
+  if (ts.isShorthandPropertyAssignment(parent)) return checker.getShorthandAssignmentValueSymbol(parent);
+  return checker.getSymbolAtLocation(node);
+}
+
+function indexIdentifiers(sf, checker) {
+  const uses = new Map();
+  visit(sf, (node) => {
+    if (!ts.isIdentifier(node)) return;
+    const symbol = identifierSymbol(node, checker);
+    if (!symbol) return;
+    if (!uses.has(symbol)) uses.set(symbol, []);
+    uses.get(symbol).push(node);
+  });
+  return uses;
+}
+
 // Preserve each known prefix up to the first unknown part. Bound both cyclic constants
 // and the number of combinations produced by nested conditional expressions.
-function moduleSpecifiers(expression, checker) {
+function moduleSpecifiers(expression, checker, uses, isRequire) {
   const unknown = [{ text: '', complete: false }];
   const literal = (text) => [{ text, complete: true }];
   const maxChoices = 32;
   let remaining = 128;
-  function append(left, right) {
+  function append(left, right, join = false) {
     if (left.length * right.length > maxChoices) return unknown;
-    return left.flatMap((part) =>
-      part.complete
-        ? right.map((suffix) => ({ text: part.text + suffix.text, complete: suffix.complete }))
-        : [part]
-    );
+    return left.flatMap((part) => {
+      if (!part.complete) return join ? unknown : [part];
+      return right.map((suffix) => {
+        if (!join) return { text: part.text + suffix.text, complete: suffix.complete };
+        // A relative join can lose its leading "./" and become a bare package name.
+        if (!suffix.complete && !part.text.startsWith('/')) return unknown[0];
+        const segment = suffix.text.replaceAll('\\', '/');
+        // Preserve the separator before an unknown name, especially after node_modules.
+        const tail = !suffix.complete && !segment ? '/' : segment;
+        return { text: path.posix.join(part.text, tail), complete: suffix.complete };
+      });
+    });
+  }
+  function stableDeclaration(id) {
+    const symbol = checker.getSymbolAtLocation(id);
+    const decl = symbol?.declarations?.[0];
+    if (!decl || symbol.declarations?.length !== 1 || decl.getSourceFile() !== expression.getSourceFile())
+      return;
+    for (const ref of uses(symbol)) {
+      if (ts.isAssignmentTarget(ref)) return;
+      const access = ref.parent;
+      if (
+        (ts.isPropertyAccessExpression(access) || ts.isElementAccessExpression(access)) &&
+        access.expression === ref &&
+        ts.isAssignmentTarget(access)
+      )
+        return;
+    }
+    return decl;
+  }
+  function isPathJoin(callee) {
+    if (!ts.isPropertyAccessExpression(callee) || callee.name.text !== 'join') return false;
+    const owner = callee.expression;
+    if (!ts.isIdentifier(owner)) return false;
+    const decl = stableDeclaration(owner);
+    if (!decl) return false;
+    let source;
+    if (ts.isImportClause(decl) || ts.isNamespaceImport(decl))
+      source = ts.findAncestor(decl, ts.isImportDeclaration)?.moduleSpecifier;
+    else if (ts.isVariableDeclaration(decl)) {
+      const init = decl.initializer;
+      if (init && ts.isCallExpression(init) && isRequire(init.expression)) source = init.arguments[0];
+    }
+    return source && ts.isStringLiteralLike(source) && ['node:path', 'path'].includes(source.text);
+  }
+  function parameterValues(param) {
+    const fn = param.parent;
+    if (!ts.isFunctionDeclaration(fn) || !fn.name || param.initializer || param.dotDotDotToken)
+      return unknown;
+    const position = fn.parameters.indexOf(param);
+    const choices = [];
+    if (fn.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword)) choices.push(...unknown);
+    for (const ref of uses(checker.getSymbolAtLocation(fn.name))) {
+      if (ref === fn.name) continue;
+      const call = ref.parent;
+      // A callback, export or alias can introduce callers we cannot see.
+      const direct =
+        ts.isCallExpression(call) && call.expression === ref && !call.arguments.some(ts.isSpreadElement);
+      choices.push(...(direct && call.arguments[position] ? resolve(call.arguments[position]) : unknown));
+      if (choices.length > maxChoices) return unknown;
+    }
+    return choices.length ? choices : unknown;
   }
   function resolve(expr) {
     if (--remaining < 0) return unknown;
@@ -49,15 +125,19 @@ function moduleSpecifiers(expression, checker) {
     )
       return resolve(expr.expression);
     if (ts.isIdentifier(expr)) {
-      const declaration = checker.getSymbolAtLocation(expr)?.valueDeclaration;
-      if (
-        declaration &&
-        ts.isVariableDeclaration(declaration) &&
-        declaration.parent.flags & ts.NodeFlags.Const &&
-        declaration.initializer
-      ) {
-        return resolve(declaration.initializer);
-      }
+      // Only the absolute anchor matters. Never evaluate the project's loader.
+      if (expr.text === '__dirname' && !checker.getSymbolAtLocation(expr)) return literal('/');
+      const decl = stableDeclaration(expr);
+      if (!decl) return unknown;
+      if (ts.isVariableDeclaration(decl) && decl.initializer) return resolve(decl.initializer);
+      if (ts.isParameter(decl)) return parameterValues(decl);
+    }
+    if (ts.isCallExpression(expr) && isPathJoin(expr.expression)) {
+      const args = expr.arguments;
+      if (!args.length || args.some(ts.isSpreadElement)) return unknown;
+      let paths = literal('');
+      for (const arg of args) paths = append(paths, resolve(arg), true);
+      return paths;
     }
     if (ts.isConditionalExpression(expr)) {
       const choices = [...resolve(expr.whenTrue), ...resolve(expr.whenFalse)];
@@ -192,6 +272,8 @@ export function evidence(project, names, bins) {
     const bindings = new Map();
     const definitions = new Set();
     const moduleArguments = new Set();
+    let identifiers;
+    const uses = (symbol) => (identifiers ??= indexIdentifiers(sf, checker)).get(symbol) ?? [];
     const read = (node, name, kind, member) => record(name, file, line(node), kind, member);
     function isRequire(id) {
       if (!ts.isIdentifier(id)) return false;
@@ -229,7 +311,7 @@ export function evidence(project, names, bins) {
       moduleArguments.add(spec);
       const resolved = new Set(),
         uncertain = new Set();
-      for (const { text, complete } of moduleSpecifiers(spec, checker)) {
+      for (const { text, complete } of moduleSpecifiers(spec, checker, uses, isRequire)) {
         if (complete) resolved.add(text);
         else {
           const prefix = text.replace(/^.*\bnode_modules\//, '');
@@ -334,10 +416,7 @@ export function evidence(project, names, bins) {
     visit(sf, (node) => {
       if (!ts.isIdentifier(node) || definitions.has(node)) return;
       const parent = node.parent;
-      let symbol = checker.getSymbolAtLocation(node);
-      if (ts.isExportSpecifier(parent)) symbol = checker.getExportSpecifierLocalTargetSymbol(parent);
-      if (ts.isShorthandPropertyAssignment(parent))
-        symbol = checker.getShorthandAssignmentValueSymbol(parent);
+      const symbol = identifierSymbol(node, checker);
       const targets = bindings.get(symbol);
       if (!targets) return;
       const access =

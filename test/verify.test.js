@@ -109,6 +109,29 @@ test('requires behavioral evidence, detects stale locks and unresolved runtime i
   assert.deepEqual(result.checks, []);
 });
 
+test('a runtime engine name blocks removal even when the other loader calls are local', async (t) => {
+  const root = fixture(t);
+  write(
+    root,
+    'loader.cjs',
+    [
+      'function load(name) { return require(name); }',
+      "load('./index');",
+      'exports.engine = ext => load(ext.slice(1)).__express;'
+    ].join('\n')
+  );
+  const { baseline, candidate } = session(t, root);
+  replace(candidate, 'const isNumber = Number.isFinite;');
+  uninstall(candidate);
+  write(candidate, focused, oddTest);
+  const report = await verify(candidate, 'is-number', { baseline, tests: [focused], applyTo: root });
+  assert.equal(report.status, 'unverified');
+  assert.deepEqual(report.uncertainties, [{ file: 'loader.cjs', line: 1, detail: 'require(name)' }]);
+  assert.deepEqual(report.checks, []);
+  assert.equal(report.applied, false);
+  assert.equal(read(root, 'package.json'), read(baseline, 'package.json'));
+});
+
 test('a successful empty project suite cannot verify or apply a broken change', async (t) => {
   const root = fixture(t, 'to-regex-range');
   const pkg = JSON.parse(read(root, 'package.json'));
