@@ -109,6 +109,25 @@ test('requires behavioral evidence, detects stale locks and unresolved runtime i
   assert.deepEqual(result.checks, []);
 });
 
+test('rejects a removed dependency reintroduced under a scoped dev alias', async (t) => {
+  const root = fixture(t);
+  const { baseline, candidate } = session(t, root);
+  replace(candidate, 'const isNumber = Number.isFinite;');
+  const lock = JSON.parse(read(candidate, 'package-lock.json'));
+  const pkg = lock.packages[''];
+  delete pkg.dependencies;
+  pkg.devDependencies = { '@scope/check': 'npm:is-number@6.0.0' };
+  lock.packages['node_modules/@scope/check'] = { name: 'is-number', version: '6.0.0', dev: true };
+  delete lock.packages['node_modules/is-number'];
+  write(candidate, 'package.json', JSON.stringify(pkg));
+  write(candidate, 'package-lock.json', JSON.stringify(lock));
+  write(candidate, focused, oddTest);
+  const report = await verify(candidate, 'is-number', { baseline, tests: [focused] });
+  assert.equal(report.status, 'unverified');
+  assert.deepEqual(report.issues, ['New direct alias for the original package: @scope/check']);
+  assert.deepEqual(report.dependencies.remainingPaths, [['@scope/check@6.0.0']]);
+});
+
 test('a runtime engine name blocks removal even when the other loader calls are local', async (t) => {
   const root = fixture(t);
   write(

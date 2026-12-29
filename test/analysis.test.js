@@ -94,6 +94,34 @@ test('supports older npm locks and reports unsupported workspaces explicitly', a
   await assert.rejects(analyze(root), /lockfile/);
 });
 
+test('uses shrinkwrap over the lockfile and installed tree for aliases, nested copies and links', async (t) => {
+  const root = fixture(t);
+  const manifest = {
+    name: 'consumer',
+    version: '1.0.0',
+    dependencies: { '@scope/alias': 'npm:real@1.0.0', helper: '1.0.0', linked: 'file:local' }
+  };
+  const packages = {
+    '': manifest,
+    'node_modules/@scope/alias': { name: 'real', version: '1.0.0', dependencies: { helper: '2.0.0' } },
+    'node_modules/@scope/alias/node_modules/helper': { version: '2.0.0' },
+    'node_modules/helper': { version: '1.0.0' },
+    'node_modules/linked': { link: true, resolved: 'local' },
+    local: { name: 'linked', version: '3.0.0' }
+  };
+  write(root, 'package.json', JSON.stringify(manifest));
+  write(root, 'npm-shrinkwrap.json', JSON.stringify({ lockfileVersion: 3, packages }));
+  write(root, 'node_modules/helper/package.json', '{"name":"helper","version":"9.0.0"}');
+  const report = await analyze(root);
+  assert.equal(report.lockfile, 'npm-shrinkwrap.json');
+  const byName = Object.fromEntries(report.packages.map((p) => [p.name, p]));
+  assert.equal(byName['@scope/alias'].version, '1.0.0');
+  assert.equal(byName['@scope/alias'].removableLockLocations, 2);
+  assert.equal(byName.helper.version, '1.0.0');
+  assert.equal(byName.helper.removableLockLocations, 1);
+  assert.equal(byName.linked.version, '3.0.0');
+});
+
 test('finds ESM createRequire loaders, exposed values, and npm binary names', async (t) => {
   const root = fixture(t);
   write(

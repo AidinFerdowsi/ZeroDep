@@ -4,10 +4,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import Arborist from '@npmcli/arborist';
 import semver from 'semver';
 import { binNames, evidence } from './evidence.js';
-import { dependencyChanges, packageNode, readProject, sections } from './project.js';
+import { dependencyChanges, packageNode, readProject, readTree, sections } from './project.js';
 import { copyProject, makePatch } from './worktree.js';
 
 const buildChecks = ['build', 'typecheck', 'type-check', 'check:types', 'check-types'];
@@ -190,9 +189,9 @@ export async function verify(directory, name, { baseline, tests = [], applyTo } 
           report.issues.push('New ' + section + ' entry: ' + dep);
       }
     }
-    for (const edge of current.tree.edgesOut.values()) {
-      if (edge.to?.package.name === target.package.name && !old.tree.edgesOut.has(edge.name))
-        report.issues.push('New direct alias for the original package: ' + edge.name);
+    for (const node of current.tree.edgesOut.values()) {
+      if (node.package.name === target.package.name && !old.tree.edgesOut.has(node.name))
+        report.issues.push('New direct alias for the original package: ' + node.name);
     }
     const uses = evidence(current, [name], new Map([[name, binNames(target, name)]])).get(name);
     report.references = uses.references;
@@ -265,7 +264,7 @@ export async function verify(directory, name, { baseline, tests = [], applyTo } 
           return report;
         }
         if (args[0] === 'ci' && (side === 'baseline' || side === 'candidate')) {
-          const installed = await new Arborist({ path: dir }).loadActual();
+          const installed = await readTree(dir);
           if (side === 'baseline') baselineInstall = installed;
           else
             Object.assign(

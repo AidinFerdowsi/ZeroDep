@@ -99,7 +99,7 @@ All three commands accept `--json`. Exit code `0` indicates success, `2` indicat
 
 ## What the checks cover
 
-- The scanner ranks direct runtime dependencies by usage, review concerns, and estimated removable lockfile locations. It reads the TypeScript syntax tree, npm scripts, configuration, and npm's resolved dependency graph.
+- The scanner ranks direct runtime dependencies by usage, review concerns, and estimated removable lockfile locations. It reads the TypeScript syntax tree, npm scripts, and configuration. ZeroDep runs `npm query` offline to read the lockfile during scans and the installed tree after `npm ci`. Keep npm on the agent's `PATH`.
 - For dynamic imports and `require`, the scanner follows conditional expressions, templates, unchanged local variables, arguments passed directly to local function declarations, and Node's `path.join`. Unresolved imports that could load the target are reported with source locations and block verification. Framework-specific discovery and externally supplied plugins can require manual inspection.
 - Verification compares the dependency trees actually installed by `npm ci` on this machine, reports remaining paths, runs the project's declared build, type-check and test scripts, and replays focused tests at the caller. A report that stops before both installs labels its dependency counts as lockfile data. Each change includes per-file added and removed line counts.
 - A passing report records the actual Node version and checks performed. Check other supported runtimes when a built-in's availability matters. The verifier executes install hooks and repository scripts with the current user's permissions. Use it with trusted checkouts.
