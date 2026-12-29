@@ -32,6 +32,20 @@ Setup respects `CODEX_HOME` and `CLAUDE_CONFIG_DIR`. It skips identical files an
 
 To run the latest code from GitHub, use `npx --yes github:AidinFerdowsi/ZeroDep setup`.
 
+### Upgrade and check your installation
+
+For an existing `npx` installation, preview the update, install it, then check the result.
+
+```sh
+npx zerodep-agent@latest setup --dry-run
+npx zerodep-agent@latest setup
+npx zerodep-agent@latest doctor
+```
+
+Setup compares the installed MCP runtime with the CLI version. It checks that the new server loads before switching versions, leaves a newer runtime in place, and preserves existing agent settings. A conflicting server or customized skill stops setup before the upgrade. Restart your agents after an update.
+
+`zerodep doctor` checks Node, npm and Git availability, MCP registrations, skills, and the managed runtime version without editing files or launching configured commands. Use `--agent codex`, `--agent claude`, or `--agent cursor` to narrow the checks. Add `--json` for a machine-readable report. The command exits with `0` when all checks pass and `1` on a problem.
+
 ## Benchmarks
 
 ZeroDep 0.1.0 scanned 43 direct runtime dependency declarations across the five revisions below. We picked one small dependency per project and tried seven patches. The table shows the best result for each project. These results apply to the tested callers and inputs. The three verified patches passed on Node 22.12.0 and 25.4.0.

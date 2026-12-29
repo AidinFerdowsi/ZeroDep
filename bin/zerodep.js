@@ -5,16 +5,19 @@ import metadata from '../package.json' with { type: 'json' };
 const usage = `ZeroDep — verify replacements for npm dependencies
 
   zerodep setup [--agent codex|claude|cursor ...] [--dry-run] [--json]
+  zerodep doctor [--agent codex|claude|cursor ...] [--json]
   zerodep scan [--project DIR] [--json]
   zerodep inspect PACKAGE [--prepare] [--project DIR] [--json]
   zerodep verify PACKAGE --baseline DIR --test FILE [--test FILE ...] [--project CANDIDATE] [--apply-to DIR] [--json]
   zerodep mcp
 
-setup installs the MCP server and skill for detected agents. Repeat --agent to choose specific agents.
+setup installs skills and installs or upgrades the managed MCP server for detected agents.
+doctor checks the runtime, agent settings and skills without writing files.
+Repeat --agent to choose specific agents for setup or doctor.
 --prepare makes isolated baseline and candidate copies of your current files.
 --test takes a project-relative Node caller test using node:assert. Verification requires at least one.
 verify runs npm ci and project scripts in disposable copies. Use it on trusted projects.
-Exit codes: 0 success, 1 usage or setup error, 2 unverified change or conflict.`;
+Exit codes: 0 success, 1 usage, setup or doctor error, 2 unverified change or conflict.`;
 
 const [command, ...argv] = process.argv.slice(2);
 let json = false;
@@ -22,22 +25,29 @@ try {
   if (!command || ['-h', '--help', 'help'].includes(command) || argv.includes('--help')) console.log(usage);
   else if (command === '--version' || command === '-V') console.log(metadata.version);
   else if (command === 'mcp' && !argv.length) await (await import('../src/mcp.js')).serve();
-  else if (command === 'setup') {
+  else if (command === 'setup' || command === 'doctor') {
     const { values } = parseArgs({
       args: argv,
       options: {
         agent: { type: 'string', multiple: true },
-        'dry-run': { type: 'boolean' },
+        ...(command === 'setup' ? { 'dry-run': { type: 'boolean' } } : {}),
         json: { type: 'boolean' }
       }
     });
-    const report = (await import('../src/setup.js')).setup(values.agent, values['dry-run']);
+    const { setup, doctor } = await import('../src/setup.js');
+    const report = command === 'doctor' ? doctor(values.agent) : setup(values.agent, values['dry-run']);
+    if (command === 'doctor' && !report.ok) process.exitCode = 1;
     if (values.json) console.log(JSON.stringify(report, null, 2));
-    else {
-      for (const { agent, path, changed } of report.files)
-        console.log(
-          agent + '  ' + (changed ? (report.dryRun ? 'would update' : 'updated') : 'unchanged') + '  ' + path
-        );
+    else if (command === 'doctor') {
+      console.log('ZeroDep ' + report.version);
+      for (const { name, ok, detail } of report.checks)
+        console.log((ok ? 'OK' : 'FAIL') + '  ' + name + '  ' + detail);
+    } else {
+      for (const { agent, path, changed, previousVersion, targetVersion } of report.files) {
+        const action = changed ? (report.dryRun ? 'would update' : 'updated') : 'unchanged';
+        const upgrade = previousVersion && changed ? '  ' + previousVersion + ' → ' + targetVersion : '';
+        console.log(agent + '  ' + action + upgrade + '  ' + path);
+      }
       if (!report.dryRun) console.log('Restart your agent and enable the zerodep MCP server if prompted.');
     }
   } else {
