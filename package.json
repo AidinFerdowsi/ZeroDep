@@ -4,8 +4,12 @@
   "description": "Inspect and verify repository-specific replacements for npm dependencies.",
   "type": "module",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/AidinFerdowsi/ZeroDep.git"
+  },
   "bin": {
-    "zerodep": "./bin/zerodep.js"
+    "zerodep": "bin/zerodep.js"
   },
   "files": [
     "bin",

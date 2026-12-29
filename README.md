@@ -9,7 +9,7 @@ In the upstream pilots, `is-odd@3.0.1` converted its argument to a number before
 With Node 22.12 or newer, npm, and Git, run one command from any directory.
 
 ```sh
-npx --yes github:AidinFerdowsi/ZeroDep setup
+npx zerodep-agent setup
 ```
 
 ZeroDep detects Codex, Claude Code, and Cursor from their settings or command-line tools. It registers a user-level MCP server and installs the ZeroDep skill for each detected agent. Restart the agent and approve the `zerodep` server if prompted. In Cursor, check MCP settings if the server is disabled.
@@ -19,7 +19,7 @@ Try asking *“Use ZeroDep to see which dependencies are easiest to remove.”* 
 To preview changes, append `--dry-run`. To choose agents, repeat `--agent` with `codex`, `claude`, or `cursor`. Explicit selection also works before the agent's first launch.
 
 ```sh
-npx --yes github:AidinFerdowsi/ZeroDep setup --agent codex --agent cursor --dry-run
+npx zerodep-agent setup --agent codex --agent cursor --dry-run
 ```
 
 | Agent | MCP settings | Skill directory |
@@ -28,7 +28,9 @@ npx --yes github:AidinFerdowsi/ZeroDep setup --agent codex --agent cursor --dry-
 | [Claude Code](https://code.claude.com/docs/en/mcp#user-scope) | `~/.claude.json` | `~/.claude/skills/zerodep` |
 | [Cursor](https://cursor.com/docs/context/mcp) | `~/.cursor/mcp.json` | `~/.cursor/skills/zerodep` |
 
-Setup respects `CODEX_HOME` and `CLAUDE_CONFIG_DIR`. It skips identical files and stops before editing if it finds invalid settings or a conflicting ZeroDep entry or skill. The GitHub command installs the server in `~/.zerodep/runtime` so clearing the npm cache won't break the connection. No dependencies are added to the project you want to inspect.
+Setup respects `CODEX_HOME` and `CLAUDE_CONFIG_DIR`. It skips identical files and stops before editing if it finds invalid settings or a conflicting ZeroDep entry or skill. The `npx` command installs the server in `~/.zerodep/runtime` so clearing the npm cache won't break the connection. No dependencies are added to the project you want to inspect.
+
+To run the latest code from GitHub, use `npx --yes github:AidinFerdowsi/ZeroDep setup`.
 
 ## Install the CLI from source
 
