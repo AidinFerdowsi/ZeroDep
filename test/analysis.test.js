@@ -125,3 +125,106 @@ test('finds ESM createRequire loaders, exposed values, and npm binary names', as
   assert.equal(result.uncertainties.length, 0);
   assert.ok(result.references.some((r) => r.kind === 'npm script' && r.detail.includes('numeric-check')));
 });
+
+test('resolves conditional imports and known prefixes without implicating unrelated packages', async (t) => {
+  const root = fixture(t, 'is-odd', true);
+  write(
+    root,
+    'choices.ts',
+    [
+      "const kind = enabled ? 'number' : 'odd';",
+      'const load = () => import(`is-${kind}`);',
+      "const local = ('./handlers/' as const);",
+      'const handler = (key: string) => import(local + key);',
+      "const lib = enabled ? 'is-number' : 'to-regex-range';",
+      'const check = require(lib);',
+      'check(42);',
+      "const prefix = enabled ? 'is-' : './';",
+      'const plugin = (id: string) => import(`${prefix}${id}`);',
+      "const fallback = () => import(enabled ? './fallback' : 'is-number/deep');"
+    ].join('\n')
+  );
+  const number = await analyze(root, 'is-number');
+  const range = await analyze(root, 'to-regex-range');
+  const lines = (report) =>
+    report.references
+      .filter((r) => r.file === 'choices.ts')
+      .map((r) => r.line)
+      .sort((a, b) => a - b);
+  assert.deepEqual(lines(number), [2, 6, 7, 10]);
+  assert.deepEqual(lines(range), [6, 7]);
+  assert.deepEqual(
+    number.uncertainties.map((r) => r.line),
+    [9]
+  );
+  assert.deepEqual(range.uncertainties, []);
+  const { packages } = await analyze(root);
+  for (const report of [number, range])
+    assert.equal(packages.find((p) => p.name === report.name).referenceCount, report.referenceCount);
+});
+
+test('keeps unknown branches and cyclic constants visible alongside concrete imports', async (t) => {
+  const root = fixture(t);
+  write(
+    root,
+    'unknown.mjs',
+    [
+      "export const load = (name) => import(name ? name : 'is-number');",
+      'const cycle = cycle;',
+      'import(cycle);'
+    ].join('\n')
+  );
+  const result = await analyze(root, 'is-number');
+  assert.ok(result.references.some((r) => r.file === 'unknown.mjs' && r.line === 1));
+  assert.deepEqual(
+    result.uncertainties.map((r) => r.line),
+    [1, 3]
+  );
+});
+
+test('distinguishes local loaders, comments, and printed messages from executable package usage', async (t) => {
+  const root = fixture(t);
+  write(
+    root,
+    'local.mjs',
+    [
+      "import require from './custom-loader.js';",
+      "require('is-number');",
+      "function viaModule(module) { module.require('is-number'); }",
+      "function viaBinding({require}) { require.resolve('is-number'); }",
+      "module.require('is-number');"
+    ].join('\n')
+  );
+  write(
+    root,
+    'app.config.js',
+    [
+      "import check from 'is-number';",
+      "export const title = 'Removing is-number';",
+      "loadPlugin('is-number');",
+      "execSync('node --require is-number app.cjs');"
+    ].join('\n')
+  );
+  write(root, 'plugins.yml', '# is-number was removed\nplugins:\n  - is-number\n');
+  const pkg = JSON.parse(read(root, 'package.json'));
+  pkg.scripts = { demo: "echo 'Removed is-number'", run: 'node --require is-number app.cjs' };
+  write(root, 'package.json', JSON.stringify(pkg, null, 2));
+  const result = await analyze(root, 'is-number');
+  const refs = (file) => result.references.filter((r) => r.file === file);
+  assert.deepEqual(
+    refs('local.mjs').map((r) => r.line),
+    [5]
+  );
+  assert.deepEqual(
+    refs('plugins.yml').map((r) => r.line),
+    [3]
+  );
+  assert.deepEqual(
+    refs('app.config.js').map((r) => r.line),
+    [1, 3, 4]
+  );
+  assert.deepEqual(
+    refs('package.json').map((r) => r.detail),
+    ['node --require is-number app.cjs']
+  );
+});

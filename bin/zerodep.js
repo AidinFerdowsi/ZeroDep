@@ -4,13 +4,15 @@ import metadata from '../package.json' with { type: 'json' };
 
 const usage = `ZeroDep — verify replacements for npm dependencies
 
+  zerodep setup [--agent codex|claude|cursor ...] [--dry-run] [--json]
   zerodep scan [--project DIR] [--json]
   zerodep inspect PACKAGE [--prepare] [--project DIR] [--json]
-  zerodep verify PACKAGE --baseline DIR [--project CANDIDATE] [--test FILE ...] [--apply-to DIR] [--json]
+  zerodep verify PACKAGE --baseline DIR --test FILE [--test FILE ...] [--project CANDIDATE] [--apply-to DIR] [--json]
   zerodep mcp
 
+setup installs the MCP server and skill for detected agents. Repeat --agent to choose specific agents.
 --prepare makes isolated baseline and candidate copies of your current files.
---test accepts a project-relative Node test file and can be repeated.
+--test takes a project-relative Node caller test using node:assert. Verification requires at least one.
 verify runs npm ci and project scripts in disposable copies. Use it on trusted projects.
 Exit codes: 0 success, 1 usage or setup error, 2 unverified change or conflict.`;
 
@@ -20,7 +22,25 @@ try {
   if (!command || ['-h', '--help', 'help'].includes(command) || argv.includes('--help')) console.log(usage);
   else if (command === '--version' || command === '-V') console.log(metadata.version);
   else if (command === 'mcp' && !argv.length) await (await import('../src/mcp.js')).serve();
-  else {
+  else if (command === 'setup') {
+    const { values } = parseArgs({
+      args: argv,
+      options: {
+        agent: { type: 'string', multiple: true },
+        'dry-run': { type: 'boolean' },
+        json: { type: 'boolean' }
+      }
+    });
+    const report = (await import('../src/setup.js')).setup(values.agent, values['dry-run']);
+    if (values.json) console.log(JSON.stringify(report, null, 2));
+    else {
+      for (const { agent, path, changed } of report.files)
+        console.log(
+          agent + '  ' + (changed ? (report.dryRun ? 'would update' : 'updated') : 'unchanged') + '  ' + path
+        );
+      if (!report.dryRun) console.log('Restart your agent and enable the zerodep MCP server if prompted.');
+    }
+  } else {
     if (!['scan', 'inspect', 'verify'].includes(command))
       throw new Error('Unknown command. See zerodep --help.');
     const options = { project: { type: 'string', default: '.' }, json: { type: 'boolean' } };

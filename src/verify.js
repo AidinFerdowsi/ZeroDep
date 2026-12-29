@@ -1,7 +1,9 @@
+import assert from 'node:assert';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import Arborist from '@npmcli/arborist';
 import semver from 'semver';
 import { binNames, evidence } from './evidence.js';
@@ -19,13 +21,14 @@ function validationScripts(scripts) {
 }
 const testFile = /(?:^|\/)(?:tests?|__tests__|spec)(?:\/|\.|$)|\.(?:test|spec)\.[cm]?[jt]sx?$/i;
 
-function run(cwd, command, args) {
+function run(cwd, command, args, coverage) {
   return new Promise((resolve) => {
     let output = '',
       timedOut = false;
     const env = { ...process.env, CI: 'true', npm_config_update_notifier: 'false' };
     // A parent node:test worker otherwise makes a nested test runner silently skip every file.
     delete env.NODE_TEST_CONTEXT;
+    if (coverage) env.NODE_V8_COVERAGE = coverage;
     const child = spawn(command, args, {
       cwd,
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -53,6 +56,8 @@ function run(cwd, command, args) {
     });
     child.on('close', (code) => {
       clearTimeout(timer);
+      if (coverage && code === 0 && !/^# pass [1-9]\d*\s*$/m.test(output))
+        return resolve({ passed: false, output: 'The focused file ran no passing tests.' });
       resolve(
         code === 0 && !timedOut
           ? { passed: true }
@@ -66,11 +71,47 @@ function run(cwd, command, args) {
   });
 }
 
-function shareTest(file, baseline, candidate) {
+// Node counts even an empty file as a passing test. Check what actually ran in the test worker.
+const assertions = new Set([assert.name, ...Object.keys(assert).filter((key) => /^[a-z]/.test(key))]);
+function checkCoverage(coverage, dir, file, target) {
+  let asserted = false,
+    caller = false,
+    exercised = false;
+  const ran = (fn) => fn.ranges[0].count > 0;
+  const focus = path.join(dir, file);
+  for (const entry of fs.readdirSync(coverage)) {
+    const { result } = JSON.parse(fs.readFileSync(path.join(coverage, entry)));
+    if (!result.some((s) => s.url.startsWith('file:') && fileURLToPath(s.url) === focus)) continue;
+    for (const { url, functions } of result) {
+      if (url === 'node:assert')
+        asserted ||= functions.some((fn) => assertions.has(fn.functionName) && ran(fn));
+      if (!url.startsWith('file:')) continue;
+      const source = fileURLToPath(url);
+      if (!source.startsWith(dir + path.sep) || source === focus) continue;
+      const relative = path.relative(dir, source).split(path.sep).join('/');
+      if (!relative.split('/').includes('node_modules') && !testFile.test(relative))
+        caller ||= functions.some(ran);
+      if (
+        target &&
+        source.startsWith(target.path + path.sep) &&
+        !path.relative(target.path, source).split(path.sep).includes('node_modules')
+      ) {
+        // Loading a module that exports a function doesn't exercise that function.
+        exercised ||= (functions.length === 1 ? functions : functions.slice(1)).some(ran);
+      }
+    }
+  }
+  if (!asserted) return 'The focused file ran no node:assert assertions.';
+  if (!caller) return 'The focused file did not execute project code outside the tests.';
+  if (target && !exercised) return 'The focused file did not exercise ' + target.name + ' in the baseline.';
+}
+
+function focusedTest(file, baseline, candidate) {
   const relative = path.normalize(file);
   if (
     path.isAbsolute(relative) ||
     relative.split(path.sep).includes('..') ||
+    relative.split(path.sep).includes('node_modules') ||
     !/\.[cm]?[jt]s$/.test(relative)
   ) {
     throw new Error('Supply a project-relative Node test file: ' + file);
@@ -79,12 +120,30 @@ function shareTest(file, baseline, candidate) {
     to = path.join(baseline, relative);
   if (fs.realpathSync(from) !== from || !fs.statSync(from).isFile())
     throw new Error('Expected a regular test file: ' + file);
-  fs.mkdirSync(path.dirname(to), { recursive: true });
-  if (fs.realpathSync(path.dirname(to)) !== path.dirname(to))
-    throw new Error('A test directory is a symlink: ' + file);
-  if (fs.lstatSync(to, { throwIfNoEntry: false })?.isSymbolicLink())
-    throw new Error('A test file is a symlink: ' + file);
-  fs.copyFileSync(from, to);
+  const contents = fs.readFileSync(from);
+  if (
+    fs.lstatSync(to, { throwIfNoEntry: false }) &&
+    (fs.realpathSync(to) !== to || !fs.readFileSync(to).equals(contents))
+  )
+    throw new Error('Use a new or unchanged focused test file: ' + file);
+  return { file: relative, contents };
+}
+
+async function runFocused(scratch, dir, args, { file, contents }, target) {
+  const dest = path.join(dir, file);
+  if (target && !fs.existsSync(dest)) {
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    if (fs.realpathSync(path.dirname(dest)) !== path.dirname(dest))
+      throw new Error('A test directory is a symlink: ' + file);
+    fs.writeFileSync(dest, contents, { flag: 'wx' });
+  }
+  if (!fs.existsSync(dest) || fs.realpathSync(dest) !== dest || !fs.readFileSync(dest).equals(contents))
+    return { passed: false, output: 'Focused test changed before execution: ' + file };
+  const coverage = fs.mkdtempSync(path.join(scratch, 'coverage-'));
+  const result = await run(dir, process.execPath, args, coverage);
+  if (!result.passed) return result;
+  const issue = checkCoverage(coverage, dir, file, target);
+  return issue ? { passed: false, output: issue } : result;
 }
 
 export async function verify(directory, name, { baseline, tests = [], applyTo } = {}, recheck = true) {
@@ -151,10 +210,11 @@ export async function verify(directory, name, { baseline, tests = [], applyTo } 
     const scripts = current.manifest.scripts ?? {},
       originalScripts = old.manifest.scripts ?? {};
     const originalChecks = validationScripts(originalScripts);
-    if (!tests.length && !originalChecks.some((script) => script.startsWith('test'))) {
+    if (!tests.length) {
       report.issues.push('Supply a focused caller test with --test to compare both versions.');
     }
     if (report.issues.length) return report;
+    const focused = tests.map((file) => focusedTest(file, before, after));
     const runs = [
       ['baseline', before, originalScripts],
       ['candidate', after, scripts]
@@ -191,13 +251,13 @@ export async function verify(directory, name, { baseline, tests = [], applyTo } 
     for (const [side, dir, declared] of runs) {
       const commands = [['npm', ['ci', '--include=dev', '--no-audit', '--no-fund']]];
       for (const script of validationScripts(declared)) commands.push(['npm', ['run', script]]);
-      if (tests.length && side !== 'candidate with original checks')
-        commands.push([process.execPath, ['--test', ...tests.map((file) => './' + file)]]);
-      for (const [exe, args] of commands) {
-        if (side === 'baseline' && exe === process.execPath) {
-          for (const file of tests) shareTest(file, before, after);
-        }
-        const result = await run(dir, exe, args);
+      if (side !== 'candidate with original checks')
+        for (const test of focused)
+          commands.push([process.execPath, ['--test', '--test-reporter=tap', './' + test.file], test]);
+      for (const [exe, args, test] of commands) {
+        const result = test
+          ? await runFocused(scratch, dir, args, test, side === 'baseline' ? target : null)
+          : await run(dir, exe, args);
         const command = [exe === process.execPath ? 'node' : exe, ...args].join(' ');
         report.checks.push({ side, command, ...result });
         if (!result.passed) {

@@ -39,7 +39,12 @@ export async function serve() {
       project,
       package: pkg,
       baseline: z.string(),
-      tests: z.array(z.string()).optional(),
+      tests: z
+        .array(z.string())
+        .min(1)
+        .describe(
+          'Project-relative Node tests required for verification and apply. Use node:assert on caller behavior.'
+        ),
       applyTo: z.string().optional().describe('Original working directory to receive the verified diff.')
     },
     (a) => verify(a.project, a.package, a)

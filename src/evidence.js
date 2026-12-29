@@ -22,34 +22,72 @@ function matches(text, name) {
   return new RegExp('(?:^|[^\\w@./-]|node_modules/)' + escaped + '(?=$|/|[^\\w.-])').test(text);
 }
 
-function prefixOf(expr) {
-  if (ts.isStringLiteralLike(expr)) return expr.text;
-  if (ts.isTemplateExpression(expr)) return expr.head.text;
-  if (ts.isBinaryExpression(expr) && expr.operatorToken.kind === ts.SyntaxKind.PlusToken)
-    return prefixOf(expr.left);
-  return '';
+// Preserve each known prefix up to the first unknown part. Bound both cyclic constants
+// and the number of combinations produced by nested conditional expressions.
+function moduleSpecifiers(expression, checker) {
+  const unknown = [{ text: '', complete: false }];
+  const literal = (text) => [{ text, complete: true }];
+  const maxChoices = 32;
+  let remaining = 128;
+  function append(left, right) {
+    if (left.length * right.length > maxChoices) return unknown;
+    return left.flatMap((part) =>
+      part.complete
+        ? right.map((suffix) => ({ text: part.text + suffix.text, complete: suffix.complete }))
+        : [part]
+    );
+  }
+  function resolve(expr) {
+    if (--remaining < 0) return unknown;
+    if (ts.isStringLiteralLike(expr)) return literal(expr.text);
+    if (
+      ts.isParenthesizedExpression(expr) ||
+      ts.isAsExpression(expr) ||
+      ts.isSatisfiesExpression(expr) ||
+      ts.isNonNullExpression(expr) ||
+      ts.isTypeAssertionExpression(expr)
+    )
+      return resolve(expr.expression);
+    if (ts.isIdentifier(expr)) {
+      const declaration = checker.getSymbolAtLocation(expr)?.valueDeclaration;
+      if (
+        declaration &&
+        ts.isVariableDeclaration(declaration) &&
+        declaration.parent.flags & ts.NodeFlags.Const &&
+        declaration.initializer
+      ) {
+        return resolve(declaration.initializer);
+      }
+    }
+    if (ts.isConditionalExpression(expr)) {
+      const choices = [...resolve(expr.whenTrue), ...resolve(expr.whenFalse)];
+      return choices.length <= maxChoices ? choices : unknown;
+    }
+    if (ts.isBinaryExpression(expr) && expr.operatorToken.kind === ts.SyntaxKind.PlusToken)
+      return append(resolve(expr.left), resolve(expr.right));
+    if (ts.isTemplateExpression(expr)) {
+      let choices = literal(expr.head.text);
+      for (const span of expr.templateSpans) {
+        choices = append(append(choices, resolve(span.expression)), literal(span.literal.text));
+      }
+      return choices;
+    }
+    return unknown;
+  }
+  return resolve(expression);
 }
 
-function staticSpecifier(expr, checker, seen = new Set()) {
-  if (ts.isStringLiteralLike(expr)) return expr.text;
-  if (ts.isIdentifier(expr)) {
-    const declaration = checker.getSymbolAtLocation(expr)?.valueDeclaration;
-    if (
-      !declaration ||
-      seen.has(declaration) ||
-      !ts.isVariableDeclaration(declaration) ||
-      !(declaration.parent.flags & ts.NodeFlags.Const) ||
-      !declaration.initializer
-    )
-      return;
-    seen.add(declaration);
-    return staticSpecifier(declaration.initializer, checker, seen);
-  }
-  if (ts.isBinaryExpression(expr) && expr.operatorToken.kind === ts.SyntaxKind.PlusToken) {
-    const left = staticSpecifier(expr.left, checker, new Set(seen));
-    const right = staticSpecifier(expr.right, checker, seen);
-    if (left !== undefined && right !== undefined) return left + right;
-  }
+function isLocalBinding(declaration) {
+  return (
+    ts.isVariableDeclaration(declaration) ||
+    ts.isParameter(declaration) ||
+    ts.isFunctionDeclaration(declaration) ||
+    ts.isBindingElement(declaration) ||
+    ts.isImportSpecifier(declaration) ||
+    ts.isImportClause(declaration) ||
+    ts.isNamespaceImport(declaration) ||
+    ts.isImportEqualsDeclaration(declaration)
+  );
 }
 
 function isPublicValue(value) {
@@ -92,6 +130,8 @@ export function evidence(project, names, bins) {
   const record = (name, file, line, kind, detail) =>
     results.get(name).references.push({ file, line, kind, detail });
   function scanText(file, line, text, kind, includeBins = false) {
+    if (kind === 'configuration' && /^\s*(?:#|\/\/)/.test(text)) return;
+    if (kind === 'npm script' && /^\s*(?:echo|printf)\s+[^$&|;<>\n`]*$/.test(text)) return;
     for (const name of names) {
       if (matches(text, name) || (includeBins && bins.get(name)?.some((bin) => matches(text, bin)))) {
         record(name, file, line, kind, text.trim().slice(0, 220));
@@ -151,21 +191,12 @@ export function evidence(project, names, bins) {
     const line = (node) => sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
     const bindings = new Map();
     const definitions = new Set();
+    const moduleArguments = new Set();
     const read = (node, name, kind, member) => record(name, file, line(node), kind, member);
     function isRequire(id) {
       if (!ts.isIdentifier(id)) return false;
       const declarations = checker.getSymbolAtLocation(id)?.declarations ?? [];
-      if (
-        id.text === 'require' &&
-        !declarations.some(
-          (d) =>
-            ts.isVariableDeclaration(d) ||
-            ts.isParameter(d) ||
-            ts.isFunctionDeclaration(d) ||
-            ts.isImportSpecifier(d)
-        )
-      )
-        return true;
+      if (id.text === 'require' && !declarations.some(isLocalBinding)) return true;
       // ESM can obtain a CommonJS loader under any name through node:module.
       const init = declarations.find(ts.isVariableDeclaration)?.initializer;
       if (!init || !ts.isCallExpression(init)) return false;
@@ -183,7 +214,10 @@ export function evidence(project, names, bins) {
       if (!target) return;
       if (ts.isIdentifier(target)) {
         const sym = checker.getSymbolAtLocation(target);
-        if (sym) bindings.set(sym, { name, member });
+        if (sym) {
+          if (!bindings.has(sym)) bindings.set(sym, new Map());
+          bindings.get(sym).set(name, member);
+        }
         definitions.add(target);
       } else if (ts.isObjectBindingPattern(target)) {
         for (const item of target.elements)
@@ -192,19 +226,25 @@ export function evidence(project, names, bins) {
     }
     function inspectImport(spec, node, kind) {
       if (!spec) return;
-      const specifier = staticSpecifier(spec, checker);
-      if (specifier === undefined) {
-        const prefix = prefixOf(spec);
-        if (/^(?:\.{1,2}\/|\/|node:|file:)/.test(prefix)) return;
-        for (const name of names) {
-          if (!prefix || name.startsWith(prefix) || prefix.startsWith(name + '/')) {
-            results
-              .get(name)
-              .uncertainties.push({ file, line: line(node), detail: node.getText(sf).slice(0, 180) });
+      moduleArguments.add(spec);
+      const resolved = new Set(),
+        uncertain = new Set();
+      for (const { text, complete } of moduleSpecifiers(spec, checker)) {
+        if (complete) resolved.add(text);
+        else {
+          const prefix = text.replace(/^.*\bnode_modules\//, '');
+          for (const name of names) {
+            if (name.startsWith(prefix) || prefix.startsWith(name + '/')) uncertain.add(name);
           }
         }
-        return;
       }
+      for (const name of uncertain)
+        results
+          .get(name)
+          .uncertainties.push({ file, line: line(node), detail: node.getText(sf).slice(0, 180) });
+      for (const specifier of resolved) readImport(specifier, node, kind);
+    }
+    function readImport(specifier, node, kind) {
       const parts = specifier.replace(/^.*\bnode_modules\//, '').split('/');
       const name = parts[0].startsWith('@') ? parts.slice(0, 2).join('/') : parts[0];
       if (!results.has(name)) return;
@@ -259,12 +299,17 @@ export function evidence(project, names, bins) {
           isRequire(callee) ||
           (ts.isPropertyAccessExpression(callee) &&
             ((callee.name.text === 'resolve' && isRequire(callee.expression)) ||
-              callee.getText(sf) === 'module.require'))
+              (callee.name.text === 'require' &&
+                ts.isIdentifier(callee.expression) &&
+                callee.expression.text === 'module' &&
+                !checker.getSymbolAtLocation(callee.expression)?.declarations?.some(isLocalBinding))))
         ) {
           inspectImport(node.arguments[0], node, 'require');
         }
-      } else if (configFile.test(file) && ts.isStringLiteralLike(node))
+      } else if (configFile.test(file) && ts.isStringLiteralLike(node) && !moduleArguments.has(node)) {
+        if (['title', 'description'].includes(node.parent.name?.text) && /\s/.test(node.text)) return;
         scanText(file, line(node), node.text, 'configuration');
+      }
     });
     for (const directive of sf.typeReferenceDirectives) {
       if (results.has(directive.fileName))
@@ -293,29 +338,26 @@ export function evidence(project, names, bins) {
       if (ts.isExportSpecifier(parent)) symbol = checker.getExportSpecifierLocalTargetSymbol(parent);
       if (ts.isShorthandPropertyAssignment(parent))
         symbol = checker.getShorthandAssignmentValueSymbol(parent);
-      const binding = bindings.get(symbol);
-      if (!binding) return;
-      let member = binding.member === '*' || binding.member === 'default' ? node.text : binding.member,
-        value = node;
-      if (ts.isPropertyAccessExpression(parent) && parent.expression === node) {
-        member = parent.name.text;
-        value = parent;
-      }
-      if (ts.isElementAccessExpression(parent) && parent.expression === node) {
-        member = parent.argumentExpression.getText(sf);
-        value = parent;
-      }
+      const targets = bindings.get(symbol);
+      if (!targets) return;
+      const access =
+        (ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent)) &&
+        parent.expression === node;
+      const value = access ? parent : node;
       const use = value.parent;
-      read(
-        node,
-        binding.name,
-        isPublicValue(value)
-          ? 'public export'
-          : ts.isCallExpression(use) && use.expression === value
-            ? 'call'
-            : 'use',
-        member
-      );
+      const kind = isPublicValue(value)
+        ? 'public export'
+        : ts.isCallExpression(use) && use.expression === value
+          ? 'call'
+          : 'use';
+      for (const [name, imported] of targets) {
+        let member = imported === '*' || imported === 'default' ? node.text : imported;
+        if (access)
+          member = ts.isPropertyAccessExpression(parent)
+            ? parent.name.text
+            : parent.argumentExpression.getText(sf);
+        read(node, name, kind, member);
+      }
     });
   }
   return results;

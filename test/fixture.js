@@ -7,6 +7,10 @@ import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 
 const require = createRequire(import.meta.url);
+const callers = {
+  'is-odd': require.resolve('is-odd'),
+  'to-regex-range': require.resolve('to-regex-range')
+};
 export const cli = fileURLToPath(new URL('../bin/zerodep.js', import.meta.url));
 const lock = JSON.parse(fs.readFileSync(new URL('../package-lock.json', import.meta.url)));
 export const write = (dir, file, value) => {
@@ -38,7 +42,7 @@ export function fixture(t, consumer = 'is-odd', shared = false) {
       2
     ) + '\n'
   );
-  fs.copyFileSync(require.resolve(consumer), path.join(root, 'index.js'));
+  fs.copyFileSync(callers[consumer], path.join(root, 'index.js'));
   return root;
 }
 export function uninstall(dir) {

@@ -109,6 +109,61 @@ test('requires behavioral evidence, detects stale locks and unresolved runtime i
   assert.deepEqual(result.checks, []);
 });
 
+test('a successful empty project suite cannot verify or apply a broken change', async (t) => {
+  const root = fixture(t, 'to-regex-range');
+  const pkg = JSON.parse(read(root, 'package.json'));
+  pkg.scripts = { test: 'node --test' };
+  write(root, 'package.json', JSON.stringify(pkg));
+  const { baseline, candidate } = session(t, root);
+  replace(candidate, 'const isNumber = Number.isFinite;');
+  uninstall(candidate);
+  const result = await verify(candidate, 'is-number', { baseline, applyTo: root });
+  assert.equal(result.status, 'unverified');
+  assert.match(result.issues.join(' '), /focused caller test/);
+  assert.deepEqual(result.checks, []);
+  assert.equal(result.applied, false);
+  assert.equal(read(root, 'index.js'), read(baseline, 'index.js'));
+});
+
+test('focused tests must run assertions and exercise the dependency through the caller', async (t) => {
+  const root = fixture(t, 'to-regex-range');
+  const { baseline, candidate } = session(t, root);
+  replace(candidate, 'const isNumber = Number.isFinite;');
+  uninstall(candidate);
+  for (const [source, expected] of [
+    ['', /assertion/],
+    ["require('node:test').skip('check', () => {});", /passing test/],
+    ["require('..')(1, 5);", /assertion/],
+    ["require('node:assert')(true);", /project code/],
+    ["require('..'); require('node:assert')(true);", /is-number/]
+  ]) {
+    write(candidate, focused, source);
+    const report = await verify(candidate, 'is-number', { baseline, tests: [focused], applyTo: root });
+    assert.equal(report.status, 'unverified', source);
+    assert.match(report.checks.at(-1).output, expected);
+    assert.equal(report.applied, false);
+    assert.equal(read(root, 'index.js'), read(baseline, 'index.js'));
+  }
+});
+
+test('a focused test cannot overwrite baseline source or be weakened by a candidate script', async (t) => {
+  const root = fixture(t);
+  const { baseline, candidate } = session(t, root);
+  replace(candidate, 'const isNumber = Number.isFinite;');
+  uninstall(candidate);
+  await assert.rejects(verify(candidate, 'is-number', { baseline, tests: ['index.js'] }), /new or unchanged/);
+  write(candidate, focused, oddTest);
+  const pkg = JSON.parse(read(candidate, 'package.json'));
+  pkg.scripts = { test: 'node rewrite.cjs' };
+  write(candidate, 'rewrite.cjs', "require('node:fs').writeFileSync('" + focused + "', '');");
+  write(candidate, 'package.json', JSON.stringify(pkg));
+  const report = await verify(candidate, 'is-number', { baseline, tests: [focused], applyTo: root });
+  assert.equal(report.status, 'unverified');
+  assert.match(report.checks.at(-1).output, /changed before execution/);
+  assert.equal(report.applied, false);
+  assert.equal(read(candidate, focused), oddTest);
+});
+
 test('snapshots include an ignored npm lockfile and staged and unstaged changes', (t) => {
   const root = fixture(t);
   execFileSync('git', ['init', '-q'], { cwd: root });
@@ -150,7 +205,8 @@ test('a modified project test script cannot hide a regression in the baseline su
   updated.scripts.test = 'node --version';
   write(candidate, 'package.json', JSON.stringify(updated));
   write(candidate, 'test/legacy.cjs', '');
-  const result = await verify(candidate, 'is-number', { baseline });
+  write(candidate, focused, "require('node:assert/strict').equal(require('..')(1, 5), '[1-5]');");
+  const result = await verify(candidate, 'is-number', { baseline, tests: [focused] });
   assert.equal(result.status, 'unverified');
   assert.equal(result.checks.at(-1).side, 'candidate with original checks');
   assert.match(result.checks.at(-1).output, /expected the first argument/);

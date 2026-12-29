@@ -23,7 +23,9 @@
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
     "@npmcli/arborist": "^9.9.4",
+    "jsonc-parser": "^3.3.1",
     "semver": "^7.7.0",
+    "smol-toml": "^1.9.1",
     "typescript": "~6.0.3",
     "zod": "^4.6.7"
   },
