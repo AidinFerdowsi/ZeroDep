@@ -1,6 +1,6 @@
 {
   "name": "zerodep-agent",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Inspect and verify repository-specific replacements for npm dependencies.",
   "type": "module",
   "license": "MIT",
